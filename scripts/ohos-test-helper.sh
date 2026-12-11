@@ -18,6 +18,17 @@ BINARY_DIR="${PROJECT_DIR}/target/aarch64-unknown-linux-ohos/release/deps"
 # libtest gives the test binary a hashed name; pick the most recently built.
 BINARY="$(ls -t "${BINARY_DIR}"/test_cann_execution-* 2>/dev/null | head -1)"
 DEVICE_BIN="test_cann_execution"
+HDC_TARGET="${HDC_TARGET:-}"
+
+# Select a specific device when the runner has more than one hdc target
+# (for example, an OpenHarmony emulator plus a physical phone).
+hdc_cmd() {
+    if [ -n "${HDC_TARGET}" ]; then
+        hdc -t "${HDC_TARGET}" "$@"
+    else
+        hdc "$@"
+    fi
+}
 
 # ── Helpers ────────────────────────────────────────────────────────────
 
@@ -35,11 +46,11 @@ push_to_device() {
     fi
 
     echo "=== Pushing to ${target} ==="
-    hdc shell "mkdir -p ${target}"
+    hdc_cmd shell "mkdir -p ${target}"
 
     if [ -n "$BINARY" ] && [ -f "$BINARY" ]; then
         echo "  ${BINARY##*/} -> ${target}/${DEVICE_BIN}"
-        hdc file send "$BINARY" "${target}/${DEVICE_BIN}"
+        hdc_cmd file send "$BINARY" "${target}/${DEVICE_BIN}"
     else
         echo "  WARN: test_cann_execution binary not found. Run 'make cann-device-test' first."
     fi
@@ -48,11 +59,11 @@ push_to_device() {
         local src="${DDK_LIB}/${lib}"
         if [ -f "$src" ]; then
             echo "  ${lib} -> ${target}/"
-            hdc file send "$src" "${target}/"
+            hdc_cmd file send "$src" "${target}/"
         fi
     done
 
-    hdc shell "chmod +x ${target}/${DEVICE_BIN}"
+    hdc_cmd shell "chmod +x ${target}/${DEVICE_BIN}"
     ok "pushed"
 }
 
@@ -63,7 +74,7 @@ test_on_device() {
     push_to_device "$target"
     echo ""
     echo "=== Running on device ==="
-    hdc shell "cd ${target} && LD_LIBRARY_PATH=. ./${DEVICE_BIN} --nocapture --test-threads=1"
+    hdc_cmd shell "cd ${target} && LD_LIBRARY_PATH=. ./${DEVICE_BIN} --nocapture --test-threads=1"
 }
 
 # ── WPT conformance on device ──────────────────────────────────────────
@@ -87,47 +98,56 @@ wpt_on_device() {
         echo "Error: hdc not found. Install Huawei DevEco Device Tool."
         exit 1
     fi
-    if [ -z "$(hdc list targets 2>/dev/null | grep -v '^\[Empty\]' | grep -v '^\[Fail\]' | head -n1)" ]; then
+    if [ -n "${HDC_TARGET}" ]; then
+        hdc -t "${HDC_TARGET}" shell true >/dev/null 2>&1 \
+            || fail "HDC_TARGET ${HDC_TARGET} is not reachable"
+    elif [ -z "$(hdc list targets 2>/dev/null | grep -v '^\[Empty\]' | grep -v '^\[Fail\]' | head -n1)" ]; then
         fail "no OHOS device connected (hdc list targets is empty)"
     fi
 
     echo "=== Pushing WPT to ${target} ==="
-    hdc shell "mkdir -p '${target}'"
+    hdc_cmd shell "mkdir -p '${target}'"
 
     local bin_name
     bin_name=$(basename "$wpt_bin")
     echo "  ${bin_name} -> ${target}/"
-    hdc file send "$wpt_bin" "${target}/"
-    hdc shell "chmod +x '${target}/${bin_name}'"
+    hdc_cmd file send "$wpt_bin" "${target}/"
+    hdc_cmd shell "chmod +x '${target}/${bin_name}'"
 
     for lib in libhiai.so libhiai_ir.so libhiai_ir_build.so libhiai_ir_build_aipp.so; do
         local src="${DDK_LIB}/${lib}"
         if [ -f "$src" ]; then
             echo "  ${lib} -> ${target}/"
-            hdc file send "$src" "${target}/"
+            hdc_cmd file send "$src" "${target}/"
         fi
     done
     ok "pushed"
+
+    local cann_env="" report="wpt-cann-npu-conformance.json"
+    if [ "${CANN_DEVICE:-}" = "cpu" ]; then
+        cann_env="CANN_DEVICE=cpu "
+        report="wpt-cann-cpu-conformance.json"
+    fi
 
     echo ""
     echo "=== Running WPT on device (backend=cann) ==="
     # Stream the run so progress is visible; read the exit code from a marker
     local wpt_log="/tmp/wpt-cann-device.log" rc
-    hdc shell "cd '${target}' && LD_LIBRARY_PATH=. WPT_BACKEND=cann WPT_REPORT_JSON=./wpt-conformance.json WPT_REPORT_HTML= ${WPT_AUDIT:+WPT_AUDIT=1 WPT_AUDIT_JSON=./wpt-audit.json} ./${bin_name} --test-threads=1; echo WPT_EXIT=\$?" | tee "${wpt_log}" || true
+    hdc_cmd shell "cd '${target}' && ${cann_env}LD_LIBRARY_PATH=. WPT_BACKEND=cann WPT_REPORT_JSON=./${report} WPT_REPORT_HTML= ${WPT_AUDIT:+WPT_AUDIT=1 WPT_AUDIT_JSON=./wpt-audit.json} ./${bin_name} --test-threads=1; echo WPT_EXIT=\$?" | tee "${wpt_log}" || true
     rc=$(sed -n 's/^WPT_EXIT=\([0-9][0-9]*\)$/\1/p' "${wpt_log}" | tail -n1)
     rc=${rc:-1}
 
     echo ""
     echo "=== Retrieving report ==="
-    local host_report="reports/wpt-cann-conformance.json"
+    local host_report="reports/${report}"
     mkdir -p "$(dirname "${host_report}")"
-    if hdc file recv "${target}/wpt-conformance.json" "${host_report}"; then
+    if hdc_cmd file recv "${target}/${report}" "${host_report}"; then
         ok "report -> ${host_report}"
     else
-        echo "  [WARN] failed to retrieve ${target}/wpt-conformance.json"
+        echo "  [WARN] failed to retrieve ${target}/${report}"
     fi
     if [ -n "${WPT_AUDIT:-}" ]; then
-        hdc file recv "${target}/wpt-audit.json" "$(dirname "${host_report}")/wpt-cann-audit.json" \
+        hdc_cmd file recv "${target}/wpt-audit.json" "$(dirname "${host_report}")/wpt-cann-audit.json" \
             && ok "audit -> $(dirname "${host_report}")/wpt-cann-audit.json" || true
     fi
 
